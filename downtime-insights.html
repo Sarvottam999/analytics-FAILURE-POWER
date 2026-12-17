@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>Spinning Downtime Insights</title>
+<script src='https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js'></script>
+<script src='https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js'></script>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;background:#f5f6f8;color:#222}
+header{background:#1f3a5f;color:#fff;padding:16px 24px}
+header .sub{color:#cfd9e8;font-size:13px;margin-top:4px}
+main{padding:20px 24px;max-width:1200px;margin:auto}
+#drop{border:2px dashed #7a8ca3;border-radius:10px;padding:30px;text-align:center;background:#fff}
+#drop.over{background:#e8f0fb}
+#drop label{color:#1f3a5f;text-decoration:underline;cursor:pointer}
+.muted{color:#666;font-size:13px}
+.pick{background:#fff;border-radius:8px;padding:16px;margin:16px 0;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+.pick select{padding:6px;font-size:14px;margin-right:8px}
+.pick button{padding:7px 18px;font-size:14px;background:#1f3a5f;color:#fff;border:0;border-radius:6px;cursor:pointer}
+.pick button:hover{background:#2c5282}
+.crumbs{margin:14px 0 4px;font-size:14px}
+.crumb{color:#1f3a5f;cursor:pointer;text-decoration:underline}
+h2.title{margin:6px 0 0 0;color:#1f3a5f}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:14px 0}
+.card{background:#fff;border-radius:8px;padding:14px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+.card b{font-size:22px;display:block;margin-top:4px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media(max-width:800px){.grid2{grid-template-columns:1fr}}
+section{background:#fff;border-radius:8px;padding:16px;margin:16px 0;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+h3{margin:0 0 10px 0}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:6px 8px;border-bottom:1px solid #eee;text-align:right}
+th:first-child,td:first-child{text-align:left}
+th{background:#f0f3f7}
+tr[data-p],tr[data-l]{cursor:pointer}
+tr[data-p]:hover,tr[data-l]:hover{background:#e8f0fb}
+.hide{display:none}
+li{margin-bottom:8px;line-height:1.4}
+</style>
+</head>
+<body>
+<header>
+<h2 style='margin:0'>Spinning Downtime Insights</h2>
+<div class='sub'>Upload the file, pick the sheet, press Submit. Then click a plant, a line or a bar to drill down</div>
+</header>
+<main>
+<div id='drop'>
+Drag and drop the Excel file here, or <label>choose a file<input type='file' id='file' accept='.xlsx,.xls,.xlsm' hidden></label>
+<div class='muted' id='status' style='margin-top:8px'></div>
+</div>
+<div id='pick' class='pick hide'>
+<h3>Select the sheet to analyse</h3>
+<select id='sheetSel'></select>
+<button id='submitBtn'>Submit</button>
+<div class='muted' id='pickMsg' style='margin-top:8px'></div>
+</div>
+<div id='app' class='hide'>
+<div class='crumbs' id='crumbs'></div>
+<h2 class='title' id='title'></h2>
+<div class='cards' id='kpis'></div>
+<div id='view'></div>
+</div>
+</main>
+<script>
+let wbCache = null, fileName = '', rawData = [], charts = {}, nav = { p: null, l: null };
+const $ = id => document.getElementById(id);
+const num = n => Math.round(n).toLocaleString('en-IN');
+const f1 = n => n.toFixed(1);
+const pct = (a, b) => b ? (a / b * 100).toFixed(1) + '%' : '0%';
+
+function setup() {
+  const drop = $('drop');
+  drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+  drop.ondragleave = () => drop.classList.remove('over');
+  drop.ondrop = e => {
+    e.preventDefault();
+    drop.classList.remove('over');
+    if (e.dataTransfer.files[0]) readFile(e.dataTransfer.files[0]);
+  };
+  $('file').onchange = e => { if (e.target.files[0]) readFile(e.target.files[0]); };
+  $('submitBtn').onclick = submitSheet;
+  document.addEventListener('click', e => {
+    const el = e.target.closest('[data-p],[data-l]');
+    if (!el) return;
+    const p = el.hasAttribute('data-p') ? el.dataset.p : nav.p;
+    const l = el.hasAttribute('data-l') ? el.dataset.l : null;
+    go(p, l);
+  });
+}
+
+function readFile(file) {
+  fileName = file.name;
+  $('status').textContent = 'Reading ' + file.name + ' (large files take a few seconds)...';
+  const reader = new FileReader();
+  reader.onload = e => {
+    setTimeout(() => {
+      try {
+        wbCache = XLSX.read(new Uint8Array(e.target.result), { type: 'array', cellDates: true });
+        populateSheets();
+        $('status').textContent = 'Loaded ' + fileName + '. Choose a sheet and press Submit.';
+        $('pick').classList.remove('hide');
+        $('app').classList.add('hide');
+      } catch (err) {
+        wbCache = null;
+        $('pick').classList.add('hide');
+        $('status').textContent = 'Error: ' + err.message;
+      }
+    }, 50);
+  };
+  reader.readAsArrayBuffer(file);
+}
+
+function populateSheets() {
+  const s = $('sheetSel');
+  s.innerHTML = '';
+  const first = document.createElement('option');
+  first.value = '';
+  first.textContent = '-- choose a sheet --';
+  s.appendChild(first);
+  for (const name of wbCache.SheetNames) {
+    const o = document.createElement('option');
+    o.value = name;
+    o.textContent = name;
+    s.appendChild(o);
+  }
+  $('pickMsg').textContent = '';
+}
+
+function submitSheet() {
+  const name = $('sheetSel').value;
+  if (!wbCache) { $('pickMsg').textContent = 'Please upload a file first.'; return; }
+  if (!name) { $('pickMsg').textContent = 'Please choose a sheet first.'; return; }
+  $('pickMsg').textContent = 'Analysing sheet ' + name + '...';
+  setTimeout(() => {
+    try {
+      parseSheet(name);
+      $('pickMsg').textContent = 'Analysed sheet ' + name + ' (' + rawData.length + ' rows).';
+      $('status').textContent = 'Loaded ' + fileName + ', sheet ' + name;
+    } catch (err) {
+      $('app').classList.add('hide');
+      $('pickMsg').textContent = 'Error: ' + err.message;
+    }
+  }, 50);
+}
+
+function parseSheet(name) {
+  const alias = { 'totaldowntime(hrs)': 'Total Down Time(Hrs)', 'eventstart': 'Date', 'headreason': 'Head reason', 'subheadreason': 'Sub Head reason', 'reasondesc': 'Reason Desc', 'losscapacity': 'Loss Capacity', 'functionallocation': 'Functional Location', 'plant': 'Plant' };
+  const rawRows = XLSX.utils.sheet_to_json(wbCache.Sheets[name], { defval: null });
+  const rows = rawRows.map(o => {
+    const out = {};
+    for (const k of Object.keys(o)) {
+      const key = String(k).replace(/\s+/g, '').toLowerCase();
+      out[alias[key] || k] = o[k];
+    }
+    return out;
+  });
+  if (!rows.length || !('Functional Location' in rows[0]) || !('Total Down Time(Hrs)' in rows[0])) {
+    throw new Error('This sheet has no Functional Location and Total Down Time(Hrs) columns');
+  }
+  rawData = rows.map(r => {
+    const m = String(r['Functional Location'] || '').match(/-(L[0-9]+)-/);
+    const d = r['Date'] instanceof Date ? r['Date'] : null;
+    return {
+      plant: String(r['Plant']),
+      line: m ? m[1] : 'Other',
+      year: d ? d.getFullYear() : null,
+      date: d ? d.toLocaleDateString('en-GB') : '',
+      head: r['Head reason'] || 'Unknown',
+      sub: r['Sub Head reason'] || 'Unknown',
+      desc: r['Reason Desc'] || '',
+      hrs: Number(r['Total Down Time(Hrs)']) || 0,
+      loss: Number(r['Loss Capacity']) || 0
+    };
+  });
+  $('app').classList.remove('hide');
+  go(null, null);
+}
+
+function go(p, l) {
+  nav = { p: p || null, l: l || null };
+  render();
+}
+
+function group(arr, keyFn) {
+  const g = {};
+  for (const d of arr) {
+    const k = keyFn(d);
+    if (k === null || k === undefined) continue;
+    if (!g[k]) g[k] = { events: 0, hours: 0 };
+    g[k].events++;
+    g[k].hours += d.hrs;
+  }
+  return g;
+}
+
+function sorted(g) {
+  return Object.entries(g).sort((a, b) => b[1].hours - a[1].hours);
+}
+
+function scoped() {
+  return rawData.filter(d => (!nav.p || d.plant === nav.p) && (!nav.l || d.line === nav.l));
+}
+
+function dimTable(G, total, attr) {
+  const rows = G.map(([k, v]) =>
+    `<tr ${attr ? ` data-${attr}='${k}'` : ''}><td>${k}</td><td>${num(v.events)}</td><td>${num(v.hours)}</td><td>${f1(v.hours / v.events)}</td><td>${pct(v.hours, total)}</td></tr>`
+  ).join('');
+  return `<table><tr><th>Name</th><th>Events</th><th>Hours</th><th>Avg h/event</th><th>Share</th></tr>${rows}</table>`;
+}
+
+function render() {
+  Object.values(charts).forEach(c => c.destroy());
+  charts = {};
+  const lvl = nav.l ? 2 : nav.p ? 1 : 0;
+  const S = scoped();
+  const total = S.reduce((s, d) => s + d.hrs, 0);
+  const events = S.length;
+  const all = rawData.reduce((s, d) => s + d.hrs, 0);
+  const dim = lvl === 0 ? 'plant' : lvl === 1 ? 'line' : 'sub reason';
+  const keyFn = lvl === 0 ? d => d.plant : lvl === 1 ? d => d.line : d => d.sub;
+  const attr = lvl === 0 ? 'p' : lvl === 1 ? 'l' : null;
+  const Gall = sorted(group(S, keyFn));
+  const G = lvl === 2 ? Gall.slice(0, 25) : Gall;
+  const heads = sorted(group(S, d => d.head));
+  const yrs = Object.entries(group(S, d => d.year)).sort((a, b) => a[0] - b[0]);
+  const sel = k => nav.p ? go(nav.p, k) : go(k, null);
+
+  let bc = `<span class='crumb' data-p=''>All plants</span>`;
+  if (nav.p) bc += ` &rsaquo; <span class='crumb' data-p='${nav.p}'>Plant ${nav.p}</span>`;
+  if (nav.l) bc += ` &rsaquo; <span class='crumb' data-p='${nav.p}' data-l='${nav.l}'>${nav.l}</span>`;
+  $('crumbs').innerHTML = bc;
+  $('title').textContent = lvl === 0 ? 'Overall downtime' : lvl === 1 ? 'Plant ' + nav.p + ': line-wise view' : 'Plant ' + nav.p + ' ' + nav.l + ': reason view';
+
+  $('kpis').innerHTML = [
+    ['Downtime hours', num(total)],
+    ['Events', num(events)],
+    ['Avg hours per event', f1(events ? total / events : 0)],
+    ['Share of all downtime', pct(total, all)],
+    [lvl === 0 ? 'Plants' : lvl === 1 ? 'Lines' : 'Sub reasons', Gall.length]
+  ].map(([t, v]) => `<div class='card'><span class='muted'>${t}</span><b>${v}</b></div>`).join('');
+
+  let html = '';
+  if (lvl < 2) {
+    html += `<section><h3>${lvl === 0 ? 'Plant-wise downtime (click a bar or row to drill in)' : 'Line-wise downtime (click a bar or row to see reasons)'}</h3><canvas id='mainChart' height='110'></canvas><div style='margin-top:12px'>${dimTable(G, total, attr)}</div></section>`;
+    if (lvl === 1) html += `<div class='grid2'><section><h3>Line-wise hours</h3><canvas id='lineHrsChart'></canvas></section><section><h3>Line-wise events</h3><canvas id='lineEvtChart'></canvas></section></div><section><h3>Line-wise production loss (Loss Capacity)</h3><canvas id='lineLossChart' height='110'></canvas></section>`;
+  } else {
+    html += `<section><h3>Top sub reasons in this line</h3><canvas id='mainChart' height='110'></canvas><div style='margin-top:12px'>${dimTable(G, total, null)}</div></section>`;
+    const top = S.slice().sort((a, b) => b.hrs - a.hrs).slice(0, 20);
+    html += `<section><h3>20 longest stoppages</h3><table><tr><th>Date</th><th>Head reason</th><th>Sub reason</th><th>Description</th><th>Hours</th></tr>${top.map(d => `<tr><td>${d.date}</td><td>${d.head}</td><td>${d.sub}</td><td>${d.desc}</td><td>${num(d.hrs)}</td></tr>`).join('')}</table></section>`;
+  }
+  if (lvl === 0) {
+    const allLines = sorted(group(S, d => d.plant + ' ' + d.line));
+    html += `<section><h3>Every line: hours and events (click a plant above to drill in)</h3><table><tr><th>Plant line</th><th>Events</th><th>Hours</th><th>Avg h/event</th><th>Share</th></tr>${allLines.map(([k, v]) => `<tr><td>${k}</td><td>${num(v.events)}</td><td>${num(v.hours)}</td><td>${f1(v.hours / v.events)}</td><td>${pct(v.hours, total)}</td></tr>`).join('')}</table></section>`;
+  }
+  if (lvl === 2) {
+    const yrRows = yrs.map(([y, v]) => {
+      const ys = S.filter(d => d.year === Number(y));
+      const top = sorted(group(ys, d => d.sub))[0];
+      return `<tr><td>${y}</td><td>${num(v.events)}</td><td>${num(v.hours)}</td><td>${f1(v.hours / v.events)}</td><td>${pct(v.hours, total)}</td><td>${top ? top[0] : '-'}</td></tr>`;
+    }).join('');
+    const wy = yrs.slice().sort((a, b) => b[1].hours - a[1].hours)[0];
+    const we = yrs.slice().sort((a, b) => b[1].events - a[1].events)[0];
+    const insight = wy ? `<p class='muted'>Most hours in ${wy[0]} (${num(wy[1].hours)} h). Most events in ${we[0]} (${num(we[1].events)} events).</p>` : '';
+    html += `<section><h3>Yearly breakdown for this line</h3><table><tr><th>Year</th><th>Events</th><th>Hours</th><th>Avg h/event</th><th>Share of line</th><th>Top sub reason</th></tr>${yrRows}<tr><td><b>Total</b></td><td><b>${num(events)}</b></td><td><b>${num(total)}</b></td><td><b>${f1(events ? total / events : 0)}</b></td><td>100%</td><td></td></tr></table>${insight}</section>`;
+  }
+  html += `<div class='grid2'><section><h3>Downtime by head reason</h3><canvas id='headChart'></canvas></section><section><h3>Yearly trend (hours)</h3><canvas id='yearChart'></canvas></section></div>`;
+  html += `<section><h3>Insights</h3><ul id='insights'></ul></section>`;
+  $('view').innerHTML = html;
+
+  mk('mainChart', { type: 'bar', data: { labels: G.map(x => x[0]), datasets: [{ label: 'Hours', data: G.map(x => Math.round(x[1].hours)), backgroundColor: lvl === 2 ? '#2e86c1' : '#1f3a5f' }] }, options: { plugins: { legend: { display: false } }, onClick: (e, els) => { if (attr && els.length) sel(G[els[0].index][0]); } } });
+  if (lvl === 1) {
+    const lineBar = (id, label, val, color) => mk(id, { type: 'bar', data: { labels: G.map(x => x[0]), datasets: [{ label, data: G.map(x => Math.round(val(x[0], x[1]))), backgroundColor: color }] }, options: { plugins: { legend: { display: false } } } });
+    lineBar('lineHrsChart', 'Hours', (k, v) => v.hours, '#1f3a5f');
+    lineBar('lineEvtChart', 'Events', (k, v) => v.events, '#2e86c1');
+    lineBar('lineLossChart', 'Loss Capacity', k => S.filter(d => d.line === k).reduce((s, d) => s + d.loss, 0), '#c0392b');
+  }
+  mk('headChart', { type: 'doughnut', data: { labels: heads.map(x => x[0]), datasets: [{ data: heads.map(x => Math.round(x[1].hours)) }] } });
+  mk('yearChart', { type: 'line', data: { labels: yrs.map(x => x[0]), datasets: [{ label: 'Hours', data: yrs.map(x => Math.round(x[1].hours)), borderColor: '#c0392b', tension: 0.2 }] } });
+
+  $('view').insertAdjacentHTML('afterbegin', nav.p && !nav.l ? `<section><h3>Year-by-year line timeline: hours (click a dot to drill in)</h3>${lineSelectHtml(S, 'hours')}<canvas id='hoursChart' height='110'></canvas></section><section><h3>Year-by-year line timeline: events (click a dot to drill in)</h3>${lineSelectHtml(S, 'events')}<canvas id='eventsChart' height='110'></canvas></section>` : `<section><h3>Year-by-year breakdown (hover for hours and events, click a bar segment to drill in)</h3><canvas id='stackChart' height='110'></canvas></section>`);
+  {
+    const sk = nav.l ? d => d.sub : nav.p ? d => d.line : d => d.plant;
+    const yl = [...new Set(S.map(d => d.year).filter(y => y))].sort((a, b) => a - b);
+    const keys = sorted(group(S, sk)).slice(0, 8).map(x => x[0]);
+    const palette = ['#1f3a5f', '#2e86c1', '#c0392b', '#16a085', '#f39c12', '#8e44ad', '#7f8c8d', '#d35400'];
+    const datasets = keys.map((k, i) => ({ label: k, backgroundColor: palette[i], data: yl.map(y => Math.round(S.filter(d => d.year === y && sk(d) === k).reduce((s, d) => s + d.hrs, 0))) }));
+    if (nav.p && !nav.l) { mkTimeline(S, yl, keys, sel, 'hours'); mkTimeline(S, yl, keys, sel, 'events'); }
+    else mk('stackChart', { type: 'bar', data: { labels: yl, datasets }, options: { interaction: { mode: 'index', intersect: false }, scales: { x: { stacked: true }, y: { stacked: true } }, plugins: { tooltip: { callbacks: { footer: items => { const y = yl[items[0].dataIndex]; return 'Total events: ' + num(S.filter(d => d.year === y).length); } } } }, onClick: (e, els) => { if (!els.length || !attr) return; sel(keys[els[0].datasetIndex]); } } });
+  }
+  renderInsights(S, total, events, Gall, heads, yrs, dim);
+}
+
+function mkTimeline(S, yl, keys, sel, metric) {
+  const isHrs = metric !== 'events';
+  const canvasId = isHrs ? 'hoursChart' : 'eventsChart';
+  const palette = ['#1f3a5f', '#2e86c1', '#c0392b', '#16a085', '#f39c12', '#8e44ad', '#7f8c8d', '#d35400'];
+  const sk = d => d.line;
+  const datasets = keys.map((k, i) => ({
+    label: k,
+    borderColor: palette[i],
+    backgroundColor: palette[i],
+    borderWidth: 2,
+    tension: 0.3,
+    pointStyle: 'circle',
+    pointRadius: 6,
+    pointHoverRadius: 9,
+    data: yl.map(y => Math.round(S.filter(d => d.year === y && sk(d) === k).reduce((s, d) => s + d.hrs, 0)))
+  }));
+  if (!isHrs) datasets.forEach(ds => { ds.data = yl.map(y => S.filter(d => d.year === y && sk(d) === ds.label).length); });
+  const events = (k, y) => S.filter(d => d.year === y && sk(d) === k).length;
+  mk(canvasId, {
+    type: 'line',
+    data: { labels: yl, datasets },
+    options: {
+      interaction: { mode: 'nearest', intersect: true },
+      animation: {
+        x: { type: 'number', easing: 'linear', duration: 400, from: NaN, delay(ctx) { if (ctx.type !== 'data' || ctx.xStarted) return 0; ctx.xStarted = true; return ctx.index * 400; } },
+        y: { type: 'number', easing: 'linear', duration: 400, from: 'start', delay(ctx) { if (ctx.type !== 'data' || ctx.yStarted) return 0; ctx.yStarted = true; return ctx.index * 400; } }
+      },
+      plugins: {
+        tooltip: { callbacks: { label: c => `${c.dataset.label}: ${num(c.parsed.y)} h, ${num(events(c.dataset.label, yl[c.dataIndex]))} events` } }
+      },
+      onClick: (e, els) => { if (els.length) sel(keys[els[0].datasetIndex]); }
+    }
+  });
+}
+
+function lineSelectHtml(S, metric) {
+  const lines = sorted(group(S, d => d.line));
+  const opts = "<option value='__top'>Top 8 lines</option>" + lines.map(([k]) => `<option value='${k}'>${k}</option>`).join('');
+  return `<div class='muted' style='margin-bottom:8px'>Show line: <select onchange='pickTimelineLine(this.value, "${metric}")'>${opts}</select></div>`;
+}
+
+function pickTimelineLine(v, metric) {
+  const S = scoped();
+  const yl = [...new Set(S.map(d => d.year).filter(y => y))].sort((a, b) => a - b);
+  const keys = v === '__top' ? sorted(group(S, d => d.line)).slice(0, 8).map(x => x[0]) : [v];
+  const cid = metric === 'events' ? 'eventsChart' : 'hoursChart';
+  if (charts[cid]) { charts[cid].destroy(); delete charts[cid]; }
+  mkTimeline(S, yl, keys, k => go(nav.p, k), metric);
+}
+
+function mk(id, cfg) {
+  charts[id] = new Chart($(id), cfg);
+}
+
+function renderInsights(S, total, events, Gall, heads, yrs, dim) {
+  if (!S.length) { $('insights').innerHTML = '<li>No data in this view.</li>'; return; }
+  const L = [];
+  const top = Gall[0];
+  L.push(`Largest ${dim}: ${top[0]} with ${num(top[1].hours)} hours, ${pct(top[1].hours, total)} of this view.`);
+  const freq = Gall.slice().sort((a, b) => b[1].events - a[1].events)[0];
+  L.push(`Most frequent ${dim}: ${freq[0]} with ${num(freq[1].events)} events.`);
+  const avgs = Gall.filter(x => x[1].events >= 5).sort((a, b) => b[1].hours / b[1].events - a[1].hours / a[1].events);
+  if (avgs.length) L.push(`Longest average stoppage: ${avgs[0][0]} at ${f1(avgs[0][1].hours / avgs[0][1].events)} h per event.`);
+  const h = heads[0];
+  L.push(`${h[0]} causes ${pct(h[1].hours, total)} of hours in this view.`);
+  if (yrs.length) {
+    const worst = yrs.slice().sort((a, b) => b[1].hours - a[1].hours)[0];
+    L.push(`Worst year: ${worst[0]} with ${num(worst[1].hours)} hours.`);
+  }
+  $('insights').innerHTML = L.map(x => `<li>${x}</li>`).join('');
+}
+
+setup();
+</script>
+</body>
+</html>
