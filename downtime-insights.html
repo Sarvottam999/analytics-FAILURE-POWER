@@ -63,7 +63,8 @@ Drag and drop the Excel file here, or <label>choose a file<input type='file' id=
 </div>
 </main>
 <script>
-let wbCache = null, fileName = '', rawData = [], charts = {}, nav = { p: null, l: null };
+const MN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+let wbCache = null, fileName = '', rawData = [], charts = {}, nav = { p: null, l: null, y: null };
 const $ = id => document.getElementById(id);
 const num = n => Math.round(n).toLocaleString('en-IN');
 const f1 = n => n.toFixed(1);
@@ -85,7 +86,8 @@ function setup() {
     if (!el) return;
     const p = el.hasAttribute('data-p') ? el.dataset.p : nav.p;
     const l = el.hasAttribute('data-l') ? el.dataset.l : null;
-    go(p, l);
+    const y = el.hasAttribute('data-y') ? Number(el.dataset.y) : null;
+    go(p, l, y);
   });
 }
 
@@ -165,6 +167,7 @@ function parseSheet(name) {
       plant: String(r['Plant']),
       line: m ? m[1] : 'Other',
       year: d ? d.getFullYear() : null,
+      month: d ? d.getMonth() + 1 : null,
       date: d ? d.toLocaleDateString('en-GB') : '',
       head: r['Head reason'] || 'Unknown',
       sub: r['Sub Head reason'] || 'Unknown',
@@ -174,13 +177,22 @@ function parseSheet(name) {
     };
   });
   $('app').classList.remove('hide');
-  go(null, null);
+  go(null, null, null, 'replace');
 }
 
-function go(p, l) {
-  nav = { p: p || null, l: l || null };
+function go(p, l, y, mode) {
+  nav = { p: p || null, l: (p && l) || null, y: (p && l && y) || null };
+  const st = { p: nav.p, l: nav.l, y: nav.y, dd: true };
+  if (mode === 'replace') history.replaceState(st, '');
+  else if (mode !== 'pop') history.pushState(st, '');
   render();
 }
+
+window.addEventListener('popstate', e => {
+  if (!rawData.length) return;
+  const st = e.state && e.state.dd ? e.state : { p: null, l: null, y: null };
+  go(st.p, st.l, st.y, 'pop');
+});
 
 function group(arr, keyFn) {
   const g = {};
@@ -199,7 +211,7 @@ function sorted(g) {
 }
 
 function scoped() {
-  return rawData.filter(d => (!nav.p || d.plant === nav.p) && (!nav.l || d.line === nav.l));
+  return rawData.filter(d => (!nav.p || d.plant === nav.p) && (!nav.l || d.line === nav.l) && (!nav.y || d.year === nav.y));
 }
 
 function dimTable(G, total, attr) {
@@ -212,16 +224,17 @@ function dimTable(G, total, attr) {
 function render() {
   Object.values(charts).forEach(c => c.destroy());
   charts = {};
-  const lvl = nav.l ? 2 : nav.p ? 1 : 0;
+  const lvl = nav.y ? 3 : nav.l ? 2 : nav.p ? 1 : 0;
   const S = scoped();
   const total = S.reduce((s, d) => s + d.hrs, 0);
   const events = S.length;
   const all = rawData.reduce((s, d) => s + d.hrs, 0);
   const dim = lvl === 0 ? 'plant' : lvl === 1 ? 'line' : 'sub reason';
+  const subLvl = lvl >= 2;
   const keyFn = lvl === 0 ? d => d.plant : lvl === 1 ? d => d.line : d => d.sub;
   const attr = lvl === 0 ? 'p' : lvl === 1 ? 'l' : null;
   const Gall = sorted(group(S, keyFn));
-  const G = lvl === 2 ? Gall.slice(0, 25) : Gall;
+  const G = subLvl ? Gall.slice(0, 25) : Gall;
   const heads = sorted(group(S, d => d.head));
   const yrs = Object.entries(group(S, d => d.year)).sort((a, b) => a[0] - b[0]);
   const sel = k => nav.p ? go(nav.p, k) : go(k, null);
@@ -229,8 +242,9 @@ function render() {
   let bc = `<span class='crumb' data-p=''>All plants</span>`;
   if (nav.p) bc += ` &rsaquo; <span class='crumb' data-p='${nav.p}'>Plant ${nav.p}</span>`;
   if (nav.l) bc += ` &rsaquo; <span class='crumb' data-p='${nav.p}' data-l='${nav.l}'>${nav.l}</span>`;
+  if (nav.y) bc += ` &rsaquo; <span class='crumb' data-p='${nav.p}' data-l='${nav.l}' data-y='${nav.y}'>${nav.y} (months)</span>`;
   $('crumbs').innerHTML = bc;
-  $('title').textContent = lvl === 0 ? 'Overall downtime' : lvl === 1 ? 'Plant ' + nav.p + ': line-wise view' : 'Plant ' + nav.p + ' ' + nav.l + ': reason view';
+  $('title').textContent = lvl === 0 ? 'Overall downtime' : lvl === 1 ? 'Plant ' + nav.p + ': line-wise view' : lvl === 2 ? 'Plant ' + nav.p + ' ' + nav.l + ': reason view' : 'Plant ' + nav.p + ' ' + nav.l + ' ' + nav.y + ': month-wise view';
 
   $('kpis').innerHTML = [
     ['Downtime hours', num(total)],
@@ -245,13 +259,24 @@ function render() {
     html += `<section><h3>${lvl === 0 ? 'Plant-wise downtime (click a bar or row to drill in)' : 'Line-wise downtime (click a bar or row to see reasons)'}</h3><canvas id='mainChart' height='110'></canvas><div style='margin-top:12px'>${dimTable(G, total, attr)}</div></section>`;
     if (lvl === 1) html += `<div class='grid2'><section><h3>Line-wise hours</h3><canvas id='lineHrsChart'></canvas></section><section><h3>Line-wise events</h3><canvas id='lineEvtChart'></canvas></section></div><section><h3>Line-wise production loss (Loss Capacity)</h3><canvas id='lineLossChart' height='110'></canvas></section>`;
   } else {
-    html += `<section><h3>Top sub reasons in this line</h3><canvas id='mainChart' height='110'></canvas><div style='margin-top:12px'>${dimTable(G, total, null)}</div></section>`;
+    html += `<section><h3>Top sub reasons in this ${lvl === 3 ? 'line and year' : 'line'}</h3><canvas id='mainChart' height='110'></canvas><div style='margin-top:12px'>${dimTable(G, total, null)}</div></section>`;
+    if (lvl === 3) html += `<div class='grid2'><section><h3>Sub reason hours</h3><canvas id='lineHrsChart'></canvas></section><section><h3>Sub reason events</h3><canvas id='lineEvtChart'></canvas></section></div><section><h3>Sub reason production loss (Loss Capacity)</h3><canvas id='lineLossChart' height='110'></canvas></section>`;
     const top = S.slice().sort((a, b) => b.hrs - a.hrs).slice(0, 20);
     html += `<section><h3>20 longest stoppages</h3><table><tr><th>Date</th><th>Head reason</th><th>Sub reason</th><th>Description</th><th>Hours</th></tr>${top.map(d => `<tr><td>${d.date}</td><td>${d.head}</td><td>${d.sub}</td><td>${d.desc}</td><td>${num(d.hrs)}</td></tr>`).join('')}</table></section>`;
   }
   if (lvl === 0) {
     const allLines = sorted(group(S, d => d.plant + ' ' + d.line));
     html += `<section><h3>Every line: hours and events (click a plant above to drill in)</h3><table><tr><th>Plant line</th><th>Events</th><th>Hours</th><th>Avg h/event</th><th>Share</th></tr>${allLines.map(([k, v]) => `<tr><td>${k}</td><td>${num(v.events)}</td><td>${num(v.hours)}</td><td>${f1(v.hours / v.events)}</td><td>${pct(v.hours, total)}</td></tr>`).join('')}</table></section>`;
+  }
+  if (lvl === 3) {
+    const mrows = Object.entries(group(S, d => d.month)).sort((a, b) => a[0] - b[0]);
+    const mRows = mrows.map(([m, v]) => {
+      const top = sorted(group(S.filter(d => d.month === Number(m)), d => d.sub))[0];
+      return `<tr><td>${MN[m - 1]}</td><td>${num(v.events)}</td><td>${num(v.hours)}</td><td>${f1(v.hours / v.events)}</td><td>${pct(v.hours, total)}</td><td>${top ? top[0] : '-'}</td></tr>`;
+    }).join('');
+    const wm = mrows.slice().sort((a, b) => b[1].hours - a[1].hours)[0];
+    const insight = wm ? `<p class='muted'>Most hours in ${MN[wm[0] - 1]} (${num(wm[1].hours)} h).</p>` : '';
+    html += `<section><h3>Monthly breakdown for ${nav.l} in ${nav.y}</h3><table><tr><th>Month</th><th>Events</th><th>Hours</th><th>Avg h/event</th><th>Share of year</th><th>Top sub reason</th></tr>${mRows}<tr><td><b>Total</b></td><td><b>${num(events)}</b></td><td><b>${num(total)}</b></td><td><b>${f1(events ? total / events : 0)}</b></td><td>100%</td><td></td></tr></table>${insight}</section>`;
   }
   if (lvl === 2) {
     const yrRows = yrs.map(([y, v]) => {
@@ -264,54 +289,67 @@ function render() {
     const insight = wy ? `<p class='muted'>Most hours in ${wy[0]} (${num(wy[1].hours)} h). Most events in ${we[0]} (${num(we[1].events)} events).</p>` : '';
     html += `<section><h3>Yearly breakdown for this line</h3><table><tr><th>Year</th><th>Events</th><th>Hours</th><th>Avg h/event</th><th>Share of line</th><th>Top sub reason</th></tr>${yrRows}<tr><td><b>Total</b></td><td><b>${num(events)}</b></td><td><b>${num(total)}</b></td><td><b>${f1(events ? total / events : 0)}</b></td><td>100%</td><td></td></tr></table>${insight}</section>`;
   }
-  html += `<div class='grid2'><section><h3>Downtime by head reason</h3><canvas id='headChart'></canvas></section><section><h3>Yearly trend (hours)</h3><canvas id='yearChart'></canvas></section></div>`;
+  html += `<div class='grid2'><section><h3>Downtime by head reason</h3><canvas id='headChart'></canvas></section><section><h3>${lvl === 3 ? 'Monthly' : 'Yearly'} trend (hours)</h3><canvas id='yearChart'></canvas></section></div>`;
   html += `<section><h3>Insights</h3><ul id='insights'></ul></section>`;
   $('view').innerHTML = html;
 
-  mk('mainChart', { type: 'bar', data: { labels: G.map(x => x[0]), datasets: [{ label: 'Hours', data: G.map(x => Math.round(x[1].hours)), backgroundColor: lvl === 2 ? '#2e86c1' : '#1f3a5f' }] }, options: { plugins: { legend: { display: false } }, onClick: (e, els) => { if (attr && els.length) sel(G[els[0].index][0]); } } });
-  if (lvl === 1) {
+  mk('mainChart', { type: 'bar', data: { labels: G.map(x => x[0]), datasets: [{ label: 'Hours', data: G.map(x => Math.round(x[1].hours)), backgroundColor: subLvl ? '#2e86c1' : '#1f3a5f' }] }, options: { plugins: { legend: { display: false } }, onClick: (e, els) => { if (attr && els.length) sel(G[els[0].index][0]); } } });
+  if (lvl === 1 || lvl === 3) {
     const lineBar = (id, label, val, color) => mk(id, { type: 'bar', data: { labels: G.map(x => x[0]), datasets: [{ label, data: G.map(x => Math.round(val(x[0], x[1]))), backgroundColor: color }] }, options: { plugins: { legend: { display: false } } } });
     lineBar('lineHrsChart', 'Hours', (k, v) => v.hours, '#1f3a5f');
     lineBar('lineEvtChart', 'Events', (k, v) => v.events, '#2e86c1');
-    lineBar('lineLossChart', 'Loss Capacity', k => S.filter(d => d.line === k).reduce((s, d) => s + d.loss, 0), '#c0392b');
+    lineBar('lineLossChart', 'Loss Capacity', k => S.filter(d => keyFn(d) === k).reduce((s, d) => s + d.loss, 0), '#c0392b');
   }
   mk('headChart', { type: 'doughnut', data: { labels: heads.map(x => x[0]), datasets: [{ data: heads.map(x => Math.round(x[1].hours)) }] } });
-  mk('yearChart', { type: 'line', data: { labels: yrs.map(x => x[0]), datasets: [{ label: 'Hours', data: yrs.map(x => Math.round(x[1].hours)), borderColor: '#c0392b', tension: 0.2 }] } });
+  const per = lvl === 3 ? Object.entries(group(S, d => d.month)).sort((a, b) => a[0] - b[0]).map(([m, v]) => [MN[m - 1], v]) : yrs;
+  mk('yearChart', { type: 'line', data: { labels: per.map(x => x[0]), datasets: [{ label: 'Hours', data: per.map(x => Math.round(x[1].hours)), borderColor: '#c0392b', tension: 0.2 }] } });
 
-  $('view').insertAdjacentHTML('afterbegin', nav.p && !nav.l ? `<section><h3>Year-by-year line timeline: hours (click a dot to drill in)</h3>${lineSelectHtml(S, 'hours')}<canvas id='hoursChart' height='110'></canvas></section><section><h3>Year-by-year line timeline: events (click a dot to drill in)</h3>${lineSelectHtml(S, 'events')}<canvas id='eventsChart' height='110'></canvas></section>` : `<section><h3>Year-by-year breakdown (hover for hours and events, click a bar segment to drill in)</h3><canvas id='stackChart' height='110'></canvas></section>`);
+  $('view').insertAdjacentHTML('afterbegin', (lvl === 1 || lvl === 3) ? `<section><h3>${lvl === 3 ? 'Month-by-month sub reason timeline: hours' : 'Year-by-year line timeline: hours (click a dot to drill in)'}</h3>${lineSelectHtml(S, 'hours')}<canvas id='hoursChart' height='110'></canvas></section><section><h3>${lvl === 3 ? 'Month-by-month sub reason timeline: events' : 'Year-by-year line timeline: events (click a dot to drill in)'}</h3>${lineSelectHtml(S, 'events')}<canvas id='eventsChart' height='110'></canvas></section>` : `<section><h3>Year-by-year breakdown (hover for hours and events, ${lvl === 2 ? 'click a bar to see that year month-wise' : 'click a bar segment to drill in'})</h3><canvas id='stackChart' height='110'></canvas></section>`);
   {
-    const sk = nav.l ? d => d.sub : nav.p ? d => d.line : d => d.plant;
+    const sk = subLvl ? d => d.sub : nav.p ? d => d.line : d => d.plant;
     const yl = [...new Set(S.map(d => d.year).filter(y => y))].sort((a, b) => a - b);
-    const keys = sorted(group(S, sk)).slice(0, 8).map(x => x[0]);
+    const keys = sorted(group(S, sk)).slice(0, lvl === 1 || lvl === 3 ? undefined : 8).map(x => x[0]);
     const palette = ['#1f3a5f', '#2e86c1', '#c0392b', '#16a085', '#f39c12', '#8e44ad', '#7f8c8d', '#d35400'];
     const datasets = keys.map((k, i) => ({ label: k, backgroundColor: palette[i], data: yl.map(y => Math.round(S.filter(d => d.year === y && sk(d) === k).reduce((s, d) => s + d.hrs, 0))) }));
-    if (nav.p && !nav.l) { mkTimeline(S, yl, keys, sel, 'hours'); mkTimeline(S, yl, keys, sel, 'events'); }
-    else mk('stackChart', { type: 'bar', data: { labels: yl, datasets }, options: { interaction: { mode: 'index', intersect: false }, scales: { x: { stacked: true }, y: { stacked: true } }, plugins: { tooltip: { callbacks: { footer: items => { const y = yl[items[0].dataIndex]; return 'Total events: ' + num(S.filter(d => d.year === y).length); } } } }, onClick: (e, els) => { if (!els.length || !attr) return; sel(keys[els[0].datasetIndex]); } } });
+    if (lvl === 1) {
+      $('eventsChart').closest('section').insertAdjacentHTML('afterend', monthSectionsHtml(S));
+    }
+    if (lvl === 1 || lvl === 3) { mkTimeline(S, keys, lvl === 1 ? sel : () => {}, 'hours'); mkTimeline(S, keys, lvl === 1 ? sel : () => {}, 'events'); }
+    if (lvl === 1) { mkTimeline(S, keys, () => {}, 'mhours'); mkTimeline(S, keys, () => {}, 'mevents'); }
+    if (lvl === 0 || lvl === 2) mk('stackChart', { type: 'bar', data: { labels: yl, datasets }, options: { interaction: { mode: 'index', intersect: false }, scales: { x: { stacked: true }, y: { stacked: true } }, plugins: { tooltip: { callbacks: { footer: items => { const y = yl[items[0].dataIndex]; return 'Total events: ' + num(S.filter(d => d.year === y).length); } } } }, onClick: (e, els) => { if (!els.length) return; if (lvl === 2) go(nav.p, nav.l, yl[els[0].index]); else if (attr) sel(keys[els[0].datasetIndex]); } } });
   }
-  renderInsights(S, total, events, Gall, heads, yrs, dim);
+  renderInsights(S, total, events, Gall, heads, per, dim, lvl === 3 ? 'month' : 'year');
 }
 
-function mkTimeline(S, yl, keys, sel, metric) {
-  const isHrs = metric !== 'events';
-  const canvasId = isHrs ? 'hoursChart' : 'eventsChart';
+function tlSpec(S, monthly) {
+  const month = !!nav.y || !!monthly;
+  const xOf = month ? d => d.month : d => d.year;
+  const xl = [...new Set(S.map(xOf).filter(v => v))].sort((a, b) => a - b);
+  return { xOf, xl, labels: month ? xl.map(m => MN[m - 1]) : xl, sk: nav.y ? d => d.sub : d => d.line, name: nav.y ? 'sub reasons' : 'lines' };
+}
+
+function mkTimeline(S, keys, sel, metric) {
+  const { xOf, xl: yl, labels, sk } = tlSpec(S, metric[0] === 'm');
+  const isHrs = metric.endsWith('hours');
+  const canvasId = metric + 'Chart';
   const palette = ['#1f3a5f', '#2e86c1', '#c0392b', '#16a085', '#f39c12', '#8e44ad', '#7f8c8d', '#d35400'];
-  const sk = d => d.line;
+  const color = i => i < palette.length ? palette[i] : `hsl(${(i * 137.5) % 360},60%,45%)`;
   const datasets = keys.map((k, i) => ({
     label: k,
-    borderColor: palette[i],
-    backgroundColor: palette[i],
+    borderColor: color(i),
+    backgroundColor: color(i),
     borderWidth: 2,
     tension: 0.3,
     pointStyle: 'circle',
     pointRadius: 6,
     pointHoverRadius: 9,
-    data: yl.map(y => Math.round(S.filter(d => d.year === y && sk(d) === k).reduce((s, d) => s + d.hrs, 0)))
+    data: yl.map(y => Math.round(S.filter(d => xOf(d) === y && sk(d) === k).reduce((s, d) => s + d.hrs, 0)))
   }));
-  if (!isHrs) datasets.forEach(ds => { ds.data = yl.map(y => S.filter(d => d.year === y && sk(d) === ds.label).length); });
-  const events = (k, y) => S.filter(d => d.year === y && sk(d) === k).length;
+  if (!isHrs) datasets.forEach(ds => { ds.data = yl.map(y => S.filter(d => xOf(d) === y && sk(d) === ds.label).length); });
+  const events = (k, y) => S.filter(d => xOf(d) === y && sk(d) === k).length;
   mk(canvasId, {
     type: 'line',
-    data: { labels: yl, datasets },
+    data: { labels, datasets },
     options: {
       interaction: { mode: 'nearest', intersect: true },
       animation: {
@@ -327,25 +365,42 @@ function mkTimeline(S, yl, keys, sel, metric) {
 }
 
 function lineSelectHtml(S, metric) {
-  const lines = sorted(group(S, d => d.line));
-  const opts = "<option value='__top'>Top 8 lines</option>" + lines.map(([k]) => `<option value='${k}'>${k}</option>`).join('');
-  return `<div class='muted' style='margin-bottom:8px'>Show line: <select onchange='pickTimelineLine(this.value, "${metric}")'>${opts}</select></div>`;
+  const sp = tlSpec(S, metric[0] === 'm');
+  const lines = sorted(group(S, sp.sk));
+  const boxes = lines.map(([k]) => `<label style='display:inline-block;margin:0 12px 4px 0;white-space:nowrap'><input type='checkbox' class='tl-${metric}' value="${k.replace(/"/g, '&quot;')}" checked onchange='pickTimelineLine("${metric}")'> ${k}</label>`).join('');
+  return `<div class='muted' style='margin-bottom:8px'>Show ${sp.name}: <button type='button' onclick='setAllTimeline("${metric}", true)'>All</button> <button type='button' onclick='setAllTimeline("${metric}", false)'>None</button><div style='margin-top:6px;max-height:110px;overflow:auto'>${boxes}</div></div>`;
 }
 
-function pickTimelineLine(v, metric) {
-  const S = scoped();
-  const yl = [...new Set(S.map(d => d.year).filter(y => y))].sort((a, b) => a - b);
-  const keys = v === '__top' ? sorted(group(S, d => d.line)).slice(0, 8).map(x => x[0]) : [v];
-  const cid = metric === 'events' ? 'eventsChart' : 'hoursChart';
+function setAllTimeline(metric, on) {
+  document.querySelectorAll('.tl-' + metric).forEach(c => { c.checked = on; });
+  pickTimelineLine(metric);
+}
+
+function pickTimelineLine(metric) {
+  let S = scoped();
+  const monthly = metric[0] === 'm';
+  if (monthly) { const ys = [...document.querySelectorAll('.my-year')].filter(c => c.checked).map(c => Number(c.value)); S = S.filter(d => ys.includes(d.year)); }
+  const keys = [...document.querySelectorAll('.tl-' + metric)].filter(c => c.checked).map(c => c.value);
+  const cid = metric + 'Chart';
   if (charts[cid]) { charts[cid].destroy(); delete charts[cid]; }
-  mkTimeline(S, yl, keys, k => go(nav.p, k), metric);
+  mkTimeline(S, keys, monthly || nav.y ? () => {} : k => go(nav.p, k), metric);
+}
+
+function setAllYears(on) { document.querySelectorAll('.my-year').forEach(c => { c.checked = on; }); pickMonthYear(); }
+
+function pickMonthYear() { pickTimelineLine('mhours'); pickTimelineLine('mevents'); }
+
+function monthSectionsHtml(S) {
+  const yrs = [...new Set(S.map(d => d.year).filter(y => y))].sort((a, b) => a - b);
+  const sel = `<div class='muted' style='margin-bottom:8px'>Years: <button type='button' onclick='setAllYears(true)'>All</button> <button type='button' onclick='setAllYears(false)'>None</button> ${yrs.map(y => `<label style='margin:0 12px 0 8px'><input type='checkbox' class='my-year' value='${y}' checked onchange='pickMonthYear()'> ${y}</label>`).join('')}<div>Selected years are combined month by month.</div></div>`;
+  return `<section><h3>Month-wise line timeline: hours (all lines)</h3>${sel}${lineSelectHtml(S, 'mhours')}<canvas id='mhoursChart' height='110'></canvas></section><section><h3>Month-wise line timeline: events (all lines)</h3>${lineSelectHtml(S, 'mevents')}<canvas id='meventsChart' height='110'></canvas></section>`;
 }
 
 function mk(id, cfg) {
   charts[id] = new Chart($(id), cfg);
 }
 
-function renderInsights(S, total, events, Gall, heads, yrs, dim) {
+function renderInsights(S, total, events, Gall, heads, yrs, dim, pl) {
   if (!S.length) { $('insights').innerHTML = '<li>No data in this view.</li>'; return; }
   const L = [];
   const top = Gall[0];
@@ -358,7 +413,7 @@ function renderInsights(S, total, events, Gall, heads, yrs, dim) {
   L.push(`${h[0]} causes ${pct(h[1].hours, total)} of hours in this view.`);
   if (yrs.length) {
     const worst = yrs.slice().sort((a, b) => b[1].hours - a[1].hours)[0];
-    L.push(`Worst year: ${worst[0]} with ${num(worst[1].hours)} hours.`);
+    L.push(`Worst ${pl}: ${worst[0]} with ${num(worst[1].hours)} hours.`);
   }
   $('insights').innerHTML = L.map(x => `<li>${x}</li>`).join('');
 }
