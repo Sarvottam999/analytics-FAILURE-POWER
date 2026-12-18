@@ -36,6 +36,7 @@ th{background:#f0f3f7}
 tr[data-p],tr[data-l]{cursor:pointer}
 tr[data-p]:hover,tr[data-l]:hover{background:#e8f0fb}
 .hide{display:none}
+.range{margin:16px 0 0}.range select{padding:5px;font-size:14px;margin:0 4px 0 4px}.range button{padding:6px 14px}
 li{margin-bottom:8px;line-height:1.4}
 </style>
 </head>
@@ -50,12 +51,18 @@ Drag and drop the Excel file here, or <label>choose a file<input type='file' id=
 <div class='muted' id='status' style='margin-top:8px'></div>
 </div>
 <div id='pick' class='pick hide'>
-<h3>Select the sheet to analyse</h3>
-<select id='sheetSel'></select>
+<h3>Select the sheet(s) to analyse</h3>
+<div class='muted' style='margin-bottom:8px'>Tick one or more sheets. Each sheet can hold a different plant. <button type='button' id='shAll'>All</button> <button type='button' id='shNone'>None</button></div>
+<div id='sheetList' style='margin-bottom:12px'></div>
 <button id='submitBtn'>Submit</button>
 <div class='muted' id='pickMsg' style='margin-top:8px'></div>
 </div>
 <div id='app' class='hide'>
+<div class='pick range' id='rangeBar'>
+<b>Date range</b> &nbsp; From <select id='rFm'></select><select id='rFy'></select> To <select id='rTm'></select><select id='rTy'></select>
+<button type='button' id='rReset'>Full range</button>
+<span class='muted' id='rInfo' style='margin-left:8px'></span>
+</div>
 <div class='crumbs' id='crumbs'></div>
 <h2 class='title' id='title'></h2>
 <div class='cards' id='kpis'></div>
@@ -81,6 +88,11 @@ function setup() {
   };
   $('file').onchange = e => { if (e.target.files[0]) readFile(e.target.files[0]); };
   $('submitBtn').onclick = submitSheet;
+  $('shAll').onclick = () => document.querySelectorAll('.sh-box').forEach(c => { c.checked = true; });
+  $('shNone').onclick = () => document.querySelectorAll('.sh-box').forEach(c => { c.checked = false; });
+  for (const id of ['rFm', 'rFy']) $(id).onchange = () => { readRange('from'); render(); };
+  for (const id of ['rTm', 'rTy']) $(id).onchange = () => { readRange('to'); render(); };
+  $('rReset').onclick = () => { initRange(); render(); };
   document.addEventListener('click', e => {
     const el = e.target.closest('[data-p],[data-l]');
     if (!el) return;
@@ -114,31 +126,32 @@ function readFile(file) {
 }
 
 function populateSheets() {
-  const s = $('sheetSel');
-  s.innerHTML = '';
-  const first = document.createElement('option');
-  first.value = '';
-  first.textContent = '-- choose a sheet --';
-  s.appendChild(first);
+  const box = $('sheetList');
+  box.innerHTML = '';
   for (const name of wbCache.SheetNames) {
-    const o = document.createElement('option');
-    o.value = name;
-    o.textContent = name;
-    s.appendChild(o);
+    const l = document.createElement('label');
+    l.style.cssText = 'display:inline-block;margin:0 16px 6px 0;white-space:nowrap';
+    const c = document.createElement('input');
+    c.type = 'checkbox';
+    c.className = 'sh-box';
+    c.value = name;
+    l.appendChild(c);
+    l.appendChild(document.createTextNode(' ' + name));
+    box.appendChild(l);
   }
   $('pickMsg').textContent = '';
 }
 
 function submitSheet() {
-  const name = $('sheetSel').value;
+  const names = [...document.querySelectorAll('.sh-box')].filter(c => c.checked).map(c => c.value);
   if (!wbCache) { $('pickMsg').textContent = 'Please upload a file first.'; return; }
-  if (!name) { $('pickMsg').textContent = 'Please choose a sheet first.'; return; }
-  $('pickMsg').textContent = 'Analysing sheet ' + name + '...';
+  if (!names.length) { $('pickMsg').textContent = 'Please choose at least one sheet.'; return; }
+  $('pickMsg').textContent = 'Analysing ' + names.length + ' sheet(s)...';
   setTimeout(() => {
     try {
-      parseSheet(name);
-      $('pickMsg').textContent = 'Analysed sheet ' + name + ' (' + rawData.length + ' rows).';
-      $('status').textContent = 'Loaded ' + fileName + ', sheet ' + name;
+      const skipped = parseSheets(names);
+      $('pickMsg').textContent = 'Analysed ' + (names.length - skipped.length) + ' sheet(s) (' + rawData.length + ' rows).' + (skipped.length ? ' Skipped (missing Functional Location / Total Down Time columns): ' + skipped.join(', ') + '.' : '');
+      $('status').textContent = 'Loaded ' + fileName + ', sheets: ' + names.filter(n => !skipped.includes(n)).join(', ');
     } catch (err) {
       $('app').classList.add('hide');
       $('pickMsg').textContent = 'Error: ' + err.message;
@@ -146,7 +159,20 @@ function submitSheet() {
   }, 50);
 }
 
-function parseSheet(name) {
+function parseSheets(names) {
+  const all = [], skipped = [];
+  for (const n of names) {
+    try { all.push(...parseSheetRows(n)); } catch (e) { skipped.push(n); }
+  }
+  if (!all.length) throw new Error('None of the selected sheets has Functional Location and Total Down Time(Hrs) columns');
+  rawData = all;
+  $('app').classList.remove('hide');
+  initRange();
+  go(null, null, null, 'replace');
+  return skipped;
+}
+
+function parseSheetRows(name) {
   const alias = { 'totaldowntime(hrs)': 'Total Down Time(Hrs)', 'eventstart': 'Date', 'headreason': 'Head reason', 'subheadreason': 'Sub Head reason', 'reasondesc': 'Reason Desc', 'losscapacity': 'Loss Capacity', 'functionallocation': 'Functional Location', 'plant': 'Plant' };
   const rawRows = XLSX.utils.sheet_to_json(wbCache.Sheets[name], { defval: null });
   const rows = rawRows.map(o => {
@@ -160,7 +186,7 @@ function parseSheet(name) {
   if (!rows.length || !('Functional Location' in rows[0]) || !('Total Down Time(Hrs)' in rows[0])) {
     throw new Error('This sheet has no Functional Location and Total Down Time(Hrs) columns');
   }
-  rawData = rows.map(r => {
+  return rows.map(r => {
     const m = String(r['Functional Location'] || '').match(/-(L[0-9]+)-/);
     const d = r['Date'] instanceof Date ? r['Date'] : null;
     return {
@@ -176,8 +202,6 @@ function parseSheet(name) {
       loss: Number(r['Loss Capacity']) || 0
     };
   });
-  $('app').classList.remove('hide');
-  go(null, null, null, 'replace');
 }
 
 function go(p, l, y, mode) {
@@ -210,8 +234,43 @@ function sorted(g) {
   return Object.entries(g).sort((a, b) => b[1].hours - a[1].hours);
 }
 
+let rng = { from: -Infinity, to: Infinity }, dataMin = null, dataMax = null;
+const ym = d => d.year * 12 + d.month - 1;
+
+const getSel = w => $('r' + w + 'y').value ? Number($('r' + w + 'y').value) * 12 + Number($('r' + w + 'm').value) : null;
+const setSel = (w, v) => { $('r' + w + 'y').value = Math.floor(v / 12); $('r' + w + 'm').value = v % 12; };
+
+function initRange() {
+  const v = rawData.filter(d => d.year).map(ym);
+  const has = v.length > 0;
+  dataMin = has ? v.reduce((a, b) => Math.min(a, b)) : null;
+  dataMax = has ? v.reduce((a, b) => Math.max(a, b)) : null;
+  const yrs = has ? Array.from({ length: Math.floor(dataMax / 12) - Math.floor(dataMin / 12) + 1 }, (_, i) => Math.floor(dataMin / 12) + i) : [];
+  for (const w of ['F', 'T']) {
+    $('r' + w + 'y').innerHTML = yrs.map(y => `<option value='${y}'>${y}</option>`).join('');
+    $('r' + w + 'm').innerHTML = MN.map((m, i) => `<option value='${i}'>${m}</option>`).join('');
+    $('r' + w + 'y').disabled = $('r' + w + 'm').disabled = !has;
+  }
+  if (has) { setSel('F', dataMin); setSel('T', dataMax); }
+  readRange();
+}
+
+function readRange(changed) {
+  if (dataMin === null) { rng = { from: -Infinity, to: Infinity }; $('rInfo').textContent = 'No dated rows'; return; }
+  let a = getSel('F'), b = getSel('T');
+  if (a > b) { if (changed === 'from') { b = a; setSel('T', b); } else { a = b; setSel('F', a); } }
+  const full = a <= dataMin && b >= dataMax;
+  rng = full ? { from: -Infinity, to: Infinity } : { from: a, to: b };
+  $('rInfo').textContent = full ? 'Showing all data' : 'Showing ' + MN[a % 12] + ' ' + Math.floor(a / 12) + ' to ' + MN[b % 12] + ' ' + Math.floor(b / 12);
+}
+
+function ranged() {
+  if (rng.from === -Infinity) return rawData;
+  return rawData.filter(d => d.year && ym(d) >= rng.from && ym(d) <= rng.to);
+}
+
 function scoped() {
-  return rawData.filter(d => (!nav.p || d.plant === nav.p) && (!nav.l || d.line === nav.l) && (!nav.y || d.year === nav.y));
+  return ranged().filter(d => (!nav.p || d.plant === nav.p) && (!nav.l || d.line === nav.l) && (!nav.y || d.year === nav.y));
 }
 
 function dimTable(G, total, attr) {
@@ -228,7 +287,7 @@ function render() {
   const S = scoped();
   const total = S.reduce((s, d) => s + d.hrs, 0);
   const events = S.length;
-  const all = rawData.reduce((s, d) => s + d.hrs, 0);
+  const all = ranged().reduce((s, d) => s + d.hrs, 0);
   const dim = lvl === 0 ? 'plant' : lvl === 1 ? 'line' : 'sub reason';
   const subLvl = lvl >= 2;
   const keyFn = lvl === 0 ? d => d.plant : lvl === 1 ? d => d.line : d => d.sub;
@@ -263,10 +322,6 @@ function render() {
     if (lvl === 3) html += `<div class='grid2'><section><h3>Sub reason hours</h3><canvas id='lineHrsChart'></canvas></section><section><h3>Sub reason events</h3><canvas id='lineEvtChart'></canvas></section></div><section><h3>Sub reason production loss (Loss Capacity)</h3><canvas id='lineLossChart' height='110'></canvas></section>`;
     const top = S.slice().sort((a, b) => b.hrs - a.hrs).slice(0, 20);
     html += `<section><h3>20 longest stoppages</h3><table><tr><th>Date</th><th>Head reason</th><th>Sub reason</th><th>Description</th><th>Hours</th></tr>${top.map(d => `<tr><td>${d.date}</td><td>${d.head}</td><td>${d.sub}</td><td>${d.desc}</td><td>${num(d.hrs)}</td></tr>`).join('')}</table></section>`;
-  }
-  if (lvl === 0) {
-    const allLines = sorted(group(S, d => d.plant + ' ' + d.line));
-    html += `<section><h3>Every line: hours and events (click a plant above to drill in)</h3><table><tr><th>Plant line</th><th>Events</th><th>Hours</th><th>Avg h/event</th><th>Share</th></tr>${allLines.map(([k, v]) => `<tr><td>${k}</td><td>${num(v.events)}</td><td>${num(v.hours)}</td><td>${f1(v.hours / v.events)}</td><td>${pct(v.hours, total)}</td></tr>`).join('')}</table></section>`;
   }
   if (lvl === 3) {
     const mrows = Object.entries(group(S, d => d.month)).sort((a, b) => a[0] - b[0]);
@@ -304,19 +359,20 @@ function render() {
   const per = lvl === 3 ? Object.entries(group(S, d => d.month)).sort((a, b) => a[0] - b[0]).map(([m, v]) => [MN[m - 1], v]) : yrs;
   mk('yearChart', { type: 'line', data: { labels: per.map(x => x[0]), datasets: [{ label: 'Hours', data: per.map(x => Math.round(x[1].hours)), borderColor: '#c0392b', tension: 0.2 }] } });
 
-  $('view').insertAdjacentHTML('afterbegin', (lvl === 1 || lvl === 3) ? `<section><h3>${lvl === 3 ? 'Month-by-month sub reason timeline: hours' : 'Year-by-year line timeline: hours (click a dot to drill in)'}</h3>${lineSelectHtml(S, 'hours')}<canvas id='hoursChart' height='110'></canvas></section><section><h3>${lvl === 3 ? 'Month-by-month sub reason timeline: events' : 'Year-by-year line timeline: events (click a dot to drill in)'}</h3>${lineSelectHtml(S, 'events')}<canvas id='eventsChart' height='110'></canvas></section>` : `<section><h3>Year-by-year breakdown (hover for hours and events, ${lvl === 2 ? 'click a bar to see that year month-wise' : 'click a bar segment to drill in'})</h3><canvas id='stackChart' height='110'></canvas></section>`);
+  const stackSec = `<section><h3>Year-by-year breakdown (hover for hours and events, ${lvl === 2 ? 'click a bar to see that year month-wise' : 'click a bar segment to drill in'})</h3><canvas id='stackChart' height='110'></canvas></section>`;
+  $('view').insertAdjacentHTML('afterbegin', (lvl === 1 || lvl === 3) ? (lvl === 1 ? stackSec : '') + `<section><h3>${lvl === 3 ? 'Month-by-month sub reason timeline: hours' : 'Year-by-year line timeline: hours (click a dot to drill in)'}</h3>${lineSelectHtml(S, 'hours')}<canvas id='hoursChart' height='110'></canvas></section><section><h3>${lvl === 3 ? 'Month-by-month sub reason timeline: events' : 'Year-by-year line timeline: events (click a dot to drill in)'}</h3>${lineSelectHtml(S, 'events')}<canvas id='eventsChart' height='110'></canvas></section>` : lvl === 2 ? stackSec : '');
   {
     const sk = subLvl ? d => d.sub : nav.p ? d => d.line : d => d.plant;
     const yl = [...new Set(S.map(d => d.year).filter(y => y))].sort((a, b) => a - b);
     const keys = sorted(group(S, sk)).slice(0, lvl === 1 || lvl === 3 ? undefined : 8).map(x => x[0]);
     const palette = ['#1f3a5f', '#2e86c1', '#c0392b', '#16a085', '#f39c12', '#8e44ad', '#7f8c8d', '#d35400'];
-    const datasets = keys.map((k, i) => ({ label: k, backgroundColor: palette[i], data: yl.map(y => Math.round(S.filter(d => d.year === y && sk(d) === k).reduce((s, d) => s + d.hrs, 0))) }));
+    const datasets = keys.map((k, i) => ({ label: k, backgroundColor: i < palette.length ? palette[i] : `hsl(${(i * 137.5) % 360},60%,45%)`, data: yl.map(y => Math.round(S.filter(d => d.year === y && sk(d) === k).reduce((s, d) => s + d.hrs, 0))) }));
     if (lvl === 1) {
       $('eventsChart').closest('section').insertAdjacentHTML('afterend', monthSectionsHtml(S));
     }
     if (lvl === 1 || lvl === 3) { mkTimeline(S, keys, lvl === 1 ? sel : () => {}, 'hours'); mkTimeline(S, keys, lvl === 1 ? sel : () => {}, 'events'); }
     if (lvl === 1) { mkTimeline(S, keys, () => {}, 'mhours'); mkTimeline(S, keys, () => {}, 'mevents'); }
-    if (lvl === 0 || lvl === 2) mk('stackChart', { type: 'bar', data: { labels: yl, datasets }, options: { interaction: { mode: 'index', intersect: false }, scales: { x: { stacked: true }, y: { stacked: true } }, plugins: { tooltip: { callbacks: { footer: items => { const y = yl[items[0].dataIndex]; return 'Total events: ' + num(S.filter(d => d.year === y).length); } } } }, onClick: (e, els) => { if (!els.length) return; if (lvl === 2) go(nav.p, nav.l, yl[els[0].index]); else if (attr) sel(keys[els[0].datasetIndex]); } } });
+    if (lvl === 1 || lvl === 2) mk('stackChart', { type: 'bar', data: { labels: yl, datasets }, options: { interaction: { mode: 'index', intersect: false }, scales: { x: { stacked: true }, y: { stacked: true } }, plugins: { tooltip: { callbacks: { footer: items => { const y = yl[items[0].dataIndex]; return 'Total events: ' + num(S.filter(d => d.year === y).length); } } } }, onClick: (e, els) => { if (!els.length) return; if (lvl === 2) go(nav.p, nav.l, yl[els[0].index]); else if (attr) sel(keys[els[0].datasetIndex]); } } });
   }
   renderInsights(S, total, events, Gall, heads, per, dim, lvl === 3 ? 'month' : 'year');
 }
@@ -334,6 +390,8 @@ function mkTimeline(S, keys, sel, metric) {
   const canvasId = metric + 'Chart';
   const palette = ['#1f3a5f', '#2e86c1', '#c0392b', '#16a085', '#f39c12', '#8e44ad', '#7f8c8d', '#d35400'];
   const color = i => i < palette.length ? palette[i] : `hsl(${(i * 137.5) % 360},60%,45%)`;
+  const present = new Set(S.map(sk));
+  keys = keys.filter(k => present.has(k)).sort(nat);
   const datasets = keys.map((k, i) => ({
     label: k,
     borderColor: color(i),
@@ -364,9 +422,11 @@ function mkTimeline(S, keys, sel, metric) {
   });
 }
 
+const nat = (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true });
+
 function lineSelectHtml(S, metric) {
   const sp = tlSpec(S, metric[0] === 'm');
-  const lines = sorted(group(S, sp.sk));
+  const lines = Object.entries(group(S, sp.sk)).sort((a, b) => nat(a[0], b[0]));
   const boxes = lines.map(([k]) => `<label style='display:inline-block;margin:0 12px 4px 0;white-space:nowrap'><input type='checkbox' class='tl-${metric}' value="${k.replace(/"/g, '&quot;')}" checked onchange='pickTimelineLine("${metric}")'> ${k}</label>`).join('');
   return `<div class='muted' style='margin-bottom:8px'>Show ${sp.name}: <button type='button' onclick='setAllTimeline("${metric}", true)'>All</button> <button type='button' onclick='setAllTimeline("${metric}", false)'>None</button><div style='margin-top:6px;max-height:110px;overflow:auto'>${boxes}</div></div>`;
 }
